@@ -25,7 +25,9 @@
 #ifndef _WIN32
 #include <sys/types.h>
 #include <pwd.h>
+#include <spawn.h>
 #include <uuid/uuid.h>
+extern char** environ;
 #endif
 
 #include <GLFW/glfw3.h>
@@ -204,6 +206,23 @@ bool GlobMatch(std::optional<std::string> const& globPattern, std::filesystem::p
 	return RE2::FullMatch(std::string_view((const char*)fileU8.data(), fileU8.size()), reGlob);
 }
 
+// Fill a find_c result from a directory entry.
+// Query metadata through the error_code overloads. The throwing overloads abort
+// whenever status() fails on an entry, and outside of Windows (where file_size()
+// reports the cached 0 for directories) file_size() always fails on a directory,
+// which would take down every search over a folder tree.
+static void ReadFindEntry(find_c& find, std::filesystem::directory_entry const& entry)
+{
+	find.fileName = entry.path().filename();
+	std::error_code ec;
+	find.isDirectory = entry.is_directory(ec);
+	find.fileSize = find.isDirectory ? 0 : entry.file_size(ec);
+	auto mod = entry.last_write_time(ec);
+	// A failed query yields file_time_type::min(), whose negative count would
+	// wrap to a huge timestamp and sort the entry to the top of "Last Edited".
+	find.modified = ec ? 0 : mod.time_since_epoch().count();
+}
+
 bool find_c::FindFirst(std::filesystem::path const&& fileSpec)
 {
 	auto parent = fileSpec.parent_path();
@@ -213,18 +232,7 @@ bool find_c::FindFirst(std::filesystem::path const&& fileSpec)
 	for (iter = std::filesystem::directory_iterator(parent, ec); iter != std::filesystem::directory_iterator{}; ++iter) {
 		auto candFilename = iter->path().filename();
 		if (GlobMatch(globPattern, candFilename)) {
-			fileName = candFilename;
-			// Query metadata through the error_code overloads. The throwing overloads
-			// abort whenever status() fails on an entry, and outside of Windows (where
-			// file_size() reports the cached 0 for directories) file_size() always fails
-			// on a directory, which would take down every search over a folder tree.
-			std::error_code entEc;
-			isDirectory = iter->is_directory(entEc);
-			fileSize = isDirectory ? 0 : iter->file_size(entEc);
-			auto mod = iter->last_write_time(entEc);
-			// A failed query yields file_time_type::min(), whose negative count would
-			// wrap to a huge timestamp and sort the entry to the top of "Last Edited".
-			modified = entEc ? 0 : mod.time_since_epoch().count();
+			ReadFindEntry(*this, *iter);
 			return true;
 		}
 	}
@@ -240,18 +248,7 @@ bool find_c::FindNext()
 	for (++iter; iter != std::filesystem::directory_iterator{}; ++iter) {
 		auto candFilename = iter->path().filename();
 		if (GlobMatch(globPattern, candFilename)) {
-			fileName = candFilename;
-			// Query metadata through the error_code overloads. The throwing overloads
-			// abort whenever status() fails on an entry, and outside of Windows (where
-			// file_size() reports the cached 0 for directories) file_size() always fails
-			// on a directory, which would take down every search over a folder tree.
-			std::error_code entEc;
-			isDirectory = iter->is_directory(entEc);
-			fileSize = isDirectory ? 0 : iter->file_size(entEc);
-			auto mod = iter->last_write_time(entEc);
-			// A failed query yields file_time_type::min(), whose negative count would
-			// wrap to a huge timestamp and sort the entry to the top of "Last Edited".
-			modified = entEc ? 0 : mod.time_since_epoch().count();
+			ReadFindEntry(*this, *iter);
 			return true;
 		}
 	}
@@ -452,8 +449,26 @@ void sys_main_c::SpawnProcess(std::filesystem::path cmdName, const char* argList
 	}
 	FreeWideString(wideArgs);
 #else
-#warning LV: Subprocesses not implemented on this OS.
-	// TODO(LV): Implement subprocesses for other OSes.
+	// Mirror ShellExecute's "program + one argument string" contract: run through the shell
+	// so argList keeps its own quoting, with the program path single-quoted.
+	std::string cmdLine = "'";
+	for (char c : cmdName.string()) {
+		if (c == '\'') {
+			cmdLine += "'\\''";
+		} else {
+			cmdLine += c;
+		}
+	}
+	cmdLine += "'";
+	if (argList && *argList) {
+		cmdLine += " ";
+		cmdLine += argList;
+	}
+	char shPath[] = "/bin/sh";
+	char shFlag[] = "-c";
+	char* argv[] = { shPath, shFlag, cmdLine.data(), nullptr };
+	pid_t pid;
+	posix_spawn(&pid, shPath, nullptr, nullptr, argv, environ);
 #endif
 }
 
@@ -641,15 +656,25 @@ std::tuple<std::optional<std::filesystem::path>, std::optional<std::string>> Fin
 	std::filesystem::path path(pathStr);
 	return { weakly_canonical(path), {} };
 #else
+	// macOS keeps per-user application data in ~/Library/Application Support;
+	// other Unix systems follow the XDG base directory convention.
+#ifdef __APPLE__
+	std::filesystem::path const dataSubdir = "Library/Application Support";
+#else
 	if (char const* data_home_path = getenv("XDG_DATA_HOME")) {
 		return { data_home_path, {} };
 	}
+	std::filesystem::path const dataSubdir = ".local/share";
+#endif
 	if (char const* home_path = getenv("HOME")) {
-		return { std::filesystem::path(home_path) / ".local/share", {} };
+		return { std::filesystem::path(home_path) / dataSubdir, {} };
 	}
 	uid_t uid = getuid();
 	struct passwd *pw = getpwuid(uid);
-	return { std::filesystem::path(pw->pw_dir) / ".local/share", {} };
+	if (!pw || !pw->pw_dir) {
+		return { {}, "Could not determine the home directory" };
+	}
+	return { std::filesystem::path(pw->pw_dir) / dataSubdir, {} };
 #endif
 }
 

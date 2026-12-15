@@ -535,11 +535,27 @@ int sys_video_c::Apply(sys_vidSet_s* set)
 			});
 		glfwSetKeyCallback(wnd, [](GLFWwindow* wnd, int key, int scancode, int action, int mods) {
 			auto sys = (sys_main_c*)glfwGetWindowUserPointer(wnd);
+			byte k = sys->GlfwKeyToKey(key, scancode);
+			// Track physical keys before the ImGui check, so a release ImGui swallows is still seen.
+			if (action == GLFW_RELEASE) {
+				sys->heldGlfwKeys.erase(key);
+			} else if (k) {
+				sys->heldGlfwKeys[key] = k;
+			}
 			if (ImGui::GetIO().WantCaptureKeyboard) {
 				return;
 			}
-			if (byte k = sys->GlfwKeyToKey(key, scancode)) {
+			if (k) {
 				bool is_down = action == GLFW_PRESS || action == GLFW_REPEAT;
+				if (!is_down) {
+					// Another physical key for the same engine key is still down (e.g. Cmd released
+					// while Ctrl is held): keep the engine key held and send no key-up.
+					for (auto const& [heldKey, heldK] : sys->heldGlfwKeys) {
+						if (heldK == k) {
+							return;
+						}
+					}
+				}
 				sys->heldKeyState[k] = is_down;
 				sys->core->KeyEvent(k, is_down ? KE_KEYDOWN : KE_KEYUP);
 				char ch = sys->GlfwKeyExtraChar(key);
