@@ -20,6 +20,7 @@
 #endif
 
 #include <chrono>
+#include <map>
 #include <vector>
 
 // =======
@@ -66,4 +67,8 @@ public:
 	bool	errorRaised = false;
 	std::chrono::system_clock::time_point baseTime;
 	std::vector<uint8_t> heldKeyState;
+	// Physical GLFW keys currently down, with the engine key each maps to. Several physical
+	// keys can share one engine key (left/right Shift, and Ctrl/Cmd on macOS); the engine key
+	// is only released once none of them is held.
+	std::map<int, byte> heldGlfwKeys;
 };
