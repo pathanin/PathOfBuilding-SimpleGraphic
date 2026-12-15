@@ -204,6 +204,23 @@ bool GlobMatch(std::optional<std::string> const& globPattern, std::filesystem::p
 	return RE2::FullMatch(std::string_view((const char*)fileU8.data(), fileU8.size()), reGlob);
 }
 
+// Fill a find_c result from a directory entry.
+// Query metadata through the error_code overloads. The throwing overloads abort
+// whenever status() fails on an entry, and outside of Windows (where file_size()
+// reports the cached 0 for directories) file_size() always fails on a directory,
+// which would take down every search over a folder tree.
+static void ReadFindEntry(find_c& find, std::filesystem::directory_entry const& entry)
+{
+	find.fileName = entry.path().filename();
+	std::error_code ec;
+	find.isDirectory = entry.is_directory(ec);
+	find.fileSize = find.isDirectory ? 0 : entry.file_size(ec);
+	auto mod = entry.last_write_time(ec);
+	// A failed query yields file_time_type::min(), whose negative count would
+	// wrap to a huge timestamp and sort the entry to the top of "Last Edited".
+	find.modified = ec ? 0 : mod.time_since_epoch().count();
+}
+
 bool find_c::FindFirst(std::filesystem::path const&& fileSpec)
 {
 	auto parent = fileSpec.parent_path();
@@ -213,11 +230,7 @@ bool find_c::FindFirst(std::filesystem::path const&& fileSpec)
 	for (iter = std::filesystem::directory_iterator(parent, ec); iter != std::filesystem::directory_iterator{}; ++iter) {
 		auto candFilename = iter->path().filename();
 		if (GlobMatch(globPattern, candFilename)) {
-			fileName = candFilename;
-			isDirectory = iter->is_directory();
-			fileSize = iter->file_size();
-			auto mod = iter->last_write_time();
-			modified = mod.time_since_epoch().count();
+			ReadFindEntry(*this, *iter);
 			return true;
 		}
 	}
@@ -233,11 +246,7 @@ bool find_c::FindNext()
 	for (++iter; iter != std::filesystem::directory_iterator{}; ++iter) {
 		auto candFilename = iter->path().filename();
 		if (GlobMatch(globPattern, candFilename)) {
-			fileName = candFilename;
-			isDirectory = iter->is_directory();
-			fileSize = iter->file_size();
-			auto mod = iter->last_write_time();
-			modified = mod.time_since_epoch().count();
+			ReadFindEntry(*this, *iter);
 			return true;
 		}
 	}
