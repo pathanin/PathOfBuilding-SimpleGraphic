@@ -25,7 +25,9 @@
 #ifndef _WIN32
 #include <sys/types.h>
 #include <pwd.h>
+#include <spawn.h>
 #include <uuid/uuid.h>
+extern char** environ;
 #endif
 
 #include <GLFW/glfw3.h>
@@ -447,8 +449,26 @@ void sys_main_c::SpawnProcess(std::filesystem::path cmdName, const char* argList
 	}
 	FreeWideString(wideArgs);
 #else
-#warning LV: Subprocesses not implemented on this OS.
-	// TODO(LV): Implement subprocesses for other OSes.
+	// Mirror ShellExecute's "program + one argument string" contract: run through the shell
+	// so argList keeps its own quoting, with the program path single-quoted.
+	std::string cmdLine = "'";
+	for (char c : cmdName.string()) {
+		if (c == '\'') {
+			cmdLine += "'\\''";
+		} else {
+			cmdLine += c;
+		}
+	}
+	cmdLine += "'";
+	if (argList && *argList) {
+		cmdLine += " ";
+		cmdLine += argList;
+	}
+	char shPath[] = "/bin/sh";
+	char shFlag[] = "-c";
+	char* argv[] = { shPath, shFlag, cmdLine.data(), nullptr };
+	pid_t pid;
+	posix_spawn(&pid, shPath, nullptr, nullptr, argv, environ);
 #endif
 }
 
@@ -636,15 +656,25 @@ std::tuple<std::optional<std::filesystem::path>, std::optional<std::string>> Fin
 	std::filesystem::path path(pathStr);
 	return { weakly_canonical(path), {} };
 #else
+	// macOS keeps per-user application data in ~/Library/Application Support;
+	// other Unix systems follow the XDG base directory convention.
+#ifdef __APPLE__
+	std::filesystem::path const dataSubdir = "Library/Application Support";
+#else
 	if (char const* data_home_path = getenv("XDG_DATA_HOME")) {
 		return { data_home_path, {} };
 	}
+	std::filesystem::path const dataSubdir = ".local/share";
+#endif
 	if (char const* home_path = getenv("HOME")) {
-		return { std::filesystem::path(home_path) / ".local/share", {} };
+		return { std::filesystem::path(home_path) / dataSubdir, {} };
 	}
 	uid_t uid = getuid();
 	struct passwd *pw = getpwuid(uid);
-	return { std::filesystem::path(pw->pw_dir) / ".local/share", {} };
+	if (!pw || !pw->pw_dir) {
+		return { {}, "Could not determine the home directory" };
+	}
+	return { std::filesystem::path(pw->pw_dir) / dataSubdir, {} };
 #endif
 }
 
